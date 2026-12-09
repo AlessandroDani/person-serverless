@@ -4,42 +4,28 @@ provider:
   name: aws
   region: us-east-2
   stage: dev
-  iam:
-    role:
-      statements:
-        - Effect: Allow
-          Action:
-            - dynamodb:PutItem
-            - dynamodb:GetItem
-            - dynamodb:UpdateItem
-            - dynamodb:DeleteItem
-            - dynamodb:Scan
-          Resource: !GetAtt UsersTable.Arn
+  runtime: nodejs22.x
+  environment:
+    TABLE_NAME: !Ref UsersTable
 
-        - Effect: Allow
-          Action:
-            - sqs:SendMessage
-            - sqs:ReceiveMessage
-            - sqs:DeleteMessage
-            - sqs:GetQueueAttributes
-          Resource: !GetAtt UserRegistrationQueue.Arn
-
-        - Effect: Allow
-          Action:
-            - sns:Publish
-          Resource: !Ref UserNotificationTopic
+    package:
+  patterns:
+    - '!handler.test.js'
+    - '!template.yaml'
+    - '!bucket.zip'
 
 functions:
   getUsers:
     handler: handler.getUsers
-    runtime: nodejs20.x
+    role: GetUsersRole
     events:
       - http:
           path: users
           method: get
+
   postUsers:
     handler: handler.postUsers
-    runtime: nodejs18.x
+    role: PostUsersRole
     environment:
       SQS_URL: !Ref UserRegistrationQueue
     events:
@@ -47,29 +33,42 @@ functions:
           path: users
           method: post
 
-  javaHandler:
+  updateUser:
     handler: com.example.deploy.handler.StreamLambdaHandler
     runtime: java17
+    memorySize: 1024
     timeout: 29
+    role: UpdateUserRole
     package:
-      artifact: ../deploy/build/libs/final-build-v1.jar
+      artifact: ../person-deploy/build/libs/final-build-v1.jar
     events:
       - http:
           path: users
           method: put
+
+  deleteUser:
+    handler: com.example.deploy.handler.StreamLambdaHandler
+    runtime: java17
+    memorySize: 1024
+    timeout: 29
+    role: DeleteUserRole
+    package:
+      artifact: ../person-deploy/build/libs/final-build-v1.jar
+    events:
       - http:
           path: users/{id}
           method: delete
-    
+
   emailWorker:
     handler: handler.sendEmailWorker
-    runtime: nodejs20.x
+    role: EmailWorkerRole
     environment:
       SNS_TOPIC_ARN: !Ref UserNotificationTopic
     events:
       - sqs:
           arn: !GetAtt UserRegistrationQueue.Arn
-          batchSize: 1
+          batchSize: 10
+          functionResponseType: ReportBatchItemFailures
 
 resources:
   Resources:
@@ -83,15 +82,142 @@ resources:
         KeySchema:
           - AttributeName: id
             KeyType: HASH
-        BillingMode: PAY_PER_REQUEST 
+        BillingMode: PAY_PER_REQUEST
+
+    UserRegistrationDLQ:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: UserRegistrationQueue-DLQ
+        MessageRetentionPeriod: 1209600
 
     UserRegistrationQueue:
       Type: AWS::SQS::Queue
       Properties:
         QueueName: UserRegistrationQueue
         VisibilityTimeout: 30
-    
+        RedrivePolicy:
+          deadLetterTargetArn: !GetAtt UserRegistrationDLQ.Arn
+          maxReceiveCount: 5
+
     UserNotificationTopic:
       Type: AWS::SNS::Topic
       Properties:
         TopicName: UserNotificationTopic
+
+    # Roles para cada lambda, con permisos mínimos según la HU correspondiente.
+    GetUsersRole:
+      Type: AWS::IAM::Role
+      Properties:
+        AssumeRolePolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: lambda.amazonaws.com
+              Action: sts:AssumeRole
+        ManagedPolicyArns:
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        Policies:
+          - PolicyName: get-users
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action: dynamodb:Scan
+                  Resource: !GetAtt UsersTable.Arn
+
+    PostUsersRole:
+      Type: AWS::IAM::Role
+      Properties:
+        AssumeRolePolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: lambda.amazonaws.com
+              Action: sts:AssumeRole
+        ManagedPolicyArns:
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        Policies:
+          - PolicyName: post-users
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                # DeleteItem solo para revertir el registro si no se pudo encolar el correo.
+                - Effect: Allow
+                  Action:
+                    - dynamodb:PutItem
+                    - dynamodb:DeleteItem
+                  Resource: !GetAtt UsersTable.Arn
+                - Effect: Allow
+                  Action: sqs:SendMessage
+                  Resource: !GetAtt UserRegistrationQueue.Arn
+
+    UpdateUserRole:
+      Type: AWS::IAM::Role
+      Properties:
+        AssumeRolePolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: lambda.amazonaws.com
+              Action: sts:AssumeRole
+        ManagedPolicyArns:
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        Policies:
+          - PolicyName: update-user
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action: dynamodb:UpdateItem
+                  Resource: !GetAtt UsersTable.Arn
+
+    DeleteUserRole:
+      Type: AWS::IAM::Role
+      Properties:
+        AssumeRolePolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: lambda.amazonaws.com
+              Action: sts:AssumeRole
+        ManagedPolicyArns:
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        Policies:
+          - PolicyName: delete-user
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action: dynamodb:DeleteItem
+                  Resource: !GetAtt UsersTable.Arn
+
+    EmailWorkerRole:
+      Type: AWS::IAM::Role
+      Properties:
+        AssumeRolePolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: lambda.amazonaws.com
+              Action: sts:AssumeRole
+        ManagedPolicyArns:
+          - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        Policies:
+          - PolicyName: email-worker
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - sqs:ReceiveMessage
+                    - sqs:DeleteMessage
+                    - sqs:GetQueueAttributes
+                  Resource: !GetAtt UserRegistrationQueue.Arn
+                - Effect: Allow
+                  Action: sns:Publish
+                  Resource: !Ref UserNotificationTopic
