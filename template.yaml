@@ -1,11 +1,27 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: 'IaC para Usuarios CRUD completo con Lambdas separadas (HU 7, 8, 9, 12)'
 
+# Datos que cambian según quién despliega: se pasan al crear el stack, no van escritos en el repo.
+Parameters:
+  NotificationEmail:
+    Type: String
+    Description: Correo suscrito al tema SNS (debe confirmar la suscripción)
+  ArtifactsBucket:
+    Type: String
+    Description: Bucket S3 donde están bucket.zip (Node) y final-build-v1.jar (Java)
+  NodeCodeKey:
+    Type: String
+    Default: bucket.zip
+  JavaCodeKey:
+    Type: String
+    Default: final-build-v1.jar
+
 Resources:
+  # Nombre distinto al del stack de Serverless (UsersTable): los nombres de tabla son únicos por cuenta y región.
   UsersTableCF:
     Type: AWS::DynamoDB::Table
     Properties:
-      TableName: UsersTable
+      TableName: UsersTable-CF
       AttributeDefinitions:
         - AttributeName: id
           AttributeType: S
@@ -14,24 +30,37 @@ Resources:
           KeyType: HASH
       BillingMode: PAY_PER_REQUEST
 
+  RegistrationDLQCF:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: UserRegistrationQueue-DLQ-CF
+      MessageRetentionPeriod: 1209600
+
   RegistrationQueueCF:
     Type: AWS::SQS::Queue
     Properties:
       QueueName: UserRegistrationQueue-CF
+      VisibilityTimeout: 30
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt RegistrationDLQCF.Arn
+        maxReceiveCount: 5
 
   NotificationTopicCF:
     Type: AWS::SNS::Topic
     Properties:
       TopicName: UserNotificationTopic-CF
-  
+
   MyEmailSubscription:
     Type: AWS::SNS::Subscription
     Properties:
       TopicArn: !Ref NotificationTopicCF
       Protocol: email
-      Endpoint: alessandrodaniele07@gmail.com
+      Endpoint: !Ref NotificationEmail
 
-  LambdaExecutionRole:
+  # ---------- Un rol por lambda (mínimo privilegio, HU 8 y 9) ----------
+  # AWSLambdaBasicExecutionRole solo permite escribir logs en CloudWatch.
+
+  GetUsersRole:
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
@@ -41,35 +70,127 @@ Resources:
             Principal:
               Service: lambda.amazonaws.com
             Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
       Policies:
-        - PolicyName: LambdaPermissions
+        - PolicyName: get-users
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:Scan
+                Resource: !GetAtt UsersTableCF.Arn
+
+  PostUserRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: post-user
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # DeleteItem solo para revertir el registro si no se pudo encolar el correo.
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                Resource: !GetAtt UsersTableCF.Arn
+              # HU 9: la única lambda que puede escribir en la cola.
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt RegistrationQueueCF.Arn
+
+  UpdateUserRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: update-user
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt UsersTableCF.Arn
+
+  DeleteUserRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: delete-user
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:DeleteItem
+                Resource: !GetAtt UsersTableCF.Arn
+
+  # Sin acceso a DynamoDB (HU 8). HU 9: la única lambda que puede publicar en el tema.
+  EmailWorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: email-worker
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
               - Effect: Allow
                 Action:
-                  - dynamodb:PutItem
-                  - dynamodb:GetItem
-                  - dynamodb:Scan
-                  - dynamodb:UpdateItem
-                  - dynamodb:DeleteItem
-                  - sqs:SendMessage
-                  - sns:Publish
-                  - logs:CreateLogGroup
-                  - logs:CreateLogStream
-                  - logs:PutLogEvents
-                Resource: "*"
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt RegistrationQueueCF.Arn
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref NotificationTopicCF
+
+  # ---------- Lambdas: 4 del CRUD (2 Node, 2 Java) + el worker de correos ----------
 
   PostUserLambda:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: PostUser-CF
       Handler: handler.postUsers
-      Runtime: nodejs20.x
-      Role: !GetAtt LambdaExecutionRole.Arn
+      Runtime: nodejs22.x
+      Role: !GetAtt PostUserRole.Arn
       Code:
-        S3Bucket: alessandro-deploy-bucket-reto
-        S3Key: bucket.zip
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: !Ref NodeCodeKey
       Environment:
         Variables:
           TABLE_NAME: !Ref UsersTableCF
@@ -79,42 +200,59 @@ Resources:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: GetUsers-CF
-      Handler: handler.getUsers 
-      Runtime: nodejs20.x
-      Role: !GetAtt LambdaExecutionRole.Arn
+      Handler: handler.getUsers
+      Runtime: nodejs22.x
+      Role: !GetAtt GetUsersRole.Arn
       Code:
-        S3Bucket: alessandro-deploy-bucket-reto
-        S3Key: bucket.zip
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: !Ref NodeCodeKey
       Environment:
         Variables:
           TABLE_NAME: !Ref UsersTableCF
 
-  JavaHandlerLambda:
+  # Las dos lambdas de Java usan el mismo jar y el mismo handler; Spring enruta según el método.
+  UpdateUserLambda:
     Type: AWS::Lambda::Function
     Properties:
-      FunctionName: JavaHandler-CF
+      FunctionName: UpdateUser-CF
       Handler: com.example.deploy.handler.StreamLambdaHandler
       Runtime: java17
       Timeout: 29
-      MemorySize: 512
-      Role: !GetAtt LambdaExecutionRole.Arn
+      MemorySize: 1024
+      Role: !GetAtt UpdateUserRole.Arn
       Code:
-        S3Bucket: alessandro-deploy-bucket-reto
-        S3Key: final-build-v1.jar 
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: !Ref JavaCodeKey
       Environment:
         Variables:
           TABLE_NAME: !Ref UsersTableCF
-  
+
+  DeleteUserLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: DeleteUser-CF
+      Handler: com.example.deploy.handler.StreamLambdaHandler
+      Runtime: java17
+      Timeout: 29
+      MemorySize: 1024
+      Role: !GetAtt DeleteUserRole.Arn
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: !Ref JavaCodeKey
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref UsersTableCF
+
   EmailWorkerLambda:
     Type: AWS::Lambda::Function
     Properties:
       FunctionName: EmailWorker-CF
       Handler: handler.sendEmailWorker
-      Runtime: nodejs20.x
-      Role: !GetAtt LambdaExecutionRole.Arn
+      Runtime: nodejs22.x
+      Role: !GetAtt EmailWorkerRole.Arn
       Code:
-        S3Bucket: alessandro-deploy-bucket-reto
-        S3Key: bucket.zip 
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: !Ref NodeCodeKey
       Environment:
         Variables:
           SNS_TOPIC_ARN: !Ref NotificationTopicCF
@@ -126,22 +264,11 @@ Resources:
       EventSourceArn: !GetAtt RegistrationQueueCF.Arn
       FunctionName: !Ref EmailWorkerLambda
       Enabled: true
+      # Solo se reintentan los mensajes que fallaron, no el lote completo (no se duplican correos).
+      FunctionResponseTypes:
+        - ReportBatchItemFailures
 
-  LambdaSQSPolicy:
-    Type: AWS::IAM::Policy
-    Properties:
-      PolicyName: LambdaSQSPolicy
-      Roles:
-        - !Ref LambdaExecutionRole
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Action:
-              - sqs:ReceiveMessage
-              - sqs:DeleteMessage
-              - sqs:GetQueueAttributes
-            Resource: !GetAtt RegistrationQueueCF.Arn
+  # ---------- API Gateway (REST): un solo API para los 4 endpoints ----------
 
   MyApiGateway:
     Type: AWS::ApiGateway::RestApi
@@ -196,7 +323,7 @@ Resources:
       Integration:
         Type: AWS_PROXY
         IntegrationHttpMethod: POST
-        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${JavaHandlerLambda.Arn}/invocations"
+        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${UpdateUserLambda.Arn}/invocations"
 
   DeleteUserMethod:
     Type: AWS::ApiGateway::Method
@@ -208,11 +335,14 @@ Resources:
       Integration:
         Type: AWS_PROXY
         IntegrationHttpMethod: POST
-        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${JavaHandlerLambda.Arn}/invocations"
+        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${DeleteUserLambda.Arn}/invocations"
 
-  ApiDeploymentV4:
+  # Un Deployment es una foto inmutable de la API. CloudFormation solo crea uno nuevo si cambia su
+  # definición, así que al cambiar métodos o integraciones se cambia el nombre lógico (V4 → V5)
+  # para forzar una foto nueva; si no, el stage seguiría sirviendo la versión anterior.
+  ApiDeploymentV5:
     Type: AWS::ApiGateway::Deployment
-    DependsOn: 
+    DependsOn:
       - PostUsersMethod
       - GetUsersMethod
       - UpdateUserMethod
@@ -221,13 +351,14 @@ Resources:
       RestApiId: !Ref MyApiGateway
       StageName: prod
 
+  # Permiso para que API Gateway invoque cada lambda, limitado a su método y ruta.
   PermissionForPost:
     Type: AWS::Lambda::Permission
     Properties:
       Action: lambda:InvokeFunction
       FunctionName: !Ref PostUserLambda
       Principal: apigateway.amazonaws.com
-      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${MyApiGateway}/*/*"
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${MyApiGateway}/*/POST/users"
 
   PermissionForGet:
     Type: AWS::Lambda::Permission
@@ -235,15 +366,23 @@ Resources:
       Action: lambda:InvokeFunction
       FunctionName: !Ref GetUsersLambda
       Principal: apigateway.amazonaws.com
-      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${MyApiGateway}/*/*"
-  
-  PermissionForJava:
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${MyApiGateway}/*/GET/users"
+
+  PermissionForUpdate:
     Type: AWS::Lambda::Permission
     Properties:
       Action: lambda:InvokeFunction
-      FunctionName: !Ref JavaHandlerLambda
+      FunctionName: !Ref UpdateUserLambda
       Principal: apigateway.amazonaws.com
-      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${MyApiGateway}/*/*/*"
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${MyApiGateway}/*/PUT/users"
+
+  PermissionForDelete:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref DeleteUserLambda
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${MyApiGateway}/*/DELETE/users/*"
 
 Outputs:
   ApiUrl:
